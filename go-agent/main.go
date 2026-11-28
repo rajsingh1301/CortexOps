@@ -4,15 +4,16 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/rajsingh1301/CortexOps/go-agent/ccloud"
 	"github.com/rajsingh1301/CortexOps/go-agent/core"
 	"github.com/rajsingh1301/CortexOps/go-agent/decisions"
+	"github.com/rajsingh1301/CortexOps/go-agent/gate"
 	"github.com/rajsingh1301/CortexOps/go-agent/mcp"
 	"github.com/rajsingh1301/CortexOps/go-agent/skills"
 )
@@ -27,6 +28,15 @@ func main() {
 	skillsRepoPath := core.EnvOr("SKILLS_REPO_PATH", "./skills-repo")
 	orchestratorURL := core.EnvOr("NODE_ORCHESTRATOR_URL", "http://localhost:4000")
 	port := core.EnvOr("GO_AGENT_PORT", "5005")
+	// Loopback by default: only processes on this machine can reach the gate.
+	// Set GO_AGENT_HOST=0.0.0.0 only behind a network boundary (e.g. a private subnet).
+	host := core.EnvOr("GO_AGENT_HOST", "127.0.0.1")
+	// Shared secret the orchestrator must send to POST /execute. Required: the
+	// agent refuses to start without it rather than run an open gate.
+	executeToken := core.MustEnv("CORTEXOPS_AGENT_TOKEN")
+	if len(executeToken) < 32 || strings.HasPrefix(executeToken, "replace-with") {
+		log.Fatalf("CORTEXOPS_AGENT_TOKEN must be a random value of at least 32 characters (generate one with: openssl rand -hex 32)")
+	}
 
 	store, err := decisions.NewStore(ctx, connString)
 	if err != nil {
@@ -70,61 +80,18 @@ func main() {
 	// Setup HTTP server for execution triggers
 	mux := http.NewServeMux()
 
-	// POST /execute — safety-critical gated endpoint
-	mux.HandleFunc("/execute", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
+	// POST /execute — safety-critical gated endpoint (see gate/gate.go).
+	// It runs only decisions a human approved, each at most once, and only
+	// for callers that present the shared service token.
+	mux.HandleFunc("/execute", gate.Handler(gate.Config{
+		Token:     executeToken,
+		Runner:    ccloudWrapper,
+		Decisions: store,
+	}))
 
-		var req core.ExecuteRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
-			return
-		}
-
-		log.Printf("Received execution request: decisionId=%s actionType=%s", req.DecisionID, req.ActionType)
-
-		var result *ccloud.CommandResult
-		var execErr error
-
-		// Strict Whitelist Safety Gate (explicit switch-case)
-		switch req.ActionType {
-		case "backup":
-			result, execErr = ccloudWrapper.CreateBackup(r.Context())
-		case "scale_up":
-			result, execErr = ccloudWrapper.ScaleUp(r.Context(), 1)
-		case "schema_review":
-			result, execErr = ccloudWrapper.SchemaReview(r.Context())
-		case "no_action":
-			result, execErr = ccloudWrapper.NoAction(r.Context())
-		default:
-			log.Printf("[Rejected] Action type %q is not in the execution whitelist!", req.ActionType)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error": fmt.Sprintf("actionType '%s' rejected by safety whitelist", req.ActionType),
-			})
-			return
-		}
-
-		if execErr != nil {
-			log.Printf("[Error] Execution failed for actionType %s: %v", req.ActionType, execErr)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error": execErr.Error(),
-			})
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(result)
-	})
-
-	log.Printf("go-agent server listening on :%s (ccloud dryRun=%v)...", port, dryRun)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	addr := net.JoinHostPort(host, port)
+	log.Printf("go-agent server listening on %s (ccloud dryRun=%v)...", addr, dryRun)
+	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("HTTP server failed: %v", err)
 	}
 }

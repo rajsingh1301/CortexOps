@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "seed:embeddings": "node scripts/backfill_embeddings.js"
+    "seed:embeddings": "node scripts/backfill_embeddings.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.600.0",

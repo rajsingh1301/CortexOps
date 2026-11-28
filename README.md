@@ -10,13 +10,13 @@
 
 ![CortexOps CLI demo](docs/demo/demo.gif)
 
-*A 33-second terminal walkthrough: cluster health, the approval queue, approving a whitelisted action (ccloud in dry-run), the Safety Gate rejecting `drop_database`, and a memory search. Recorded against a throwaway local CockroachDB with mock Bedrock. Scripts to reproduce it are in [`docs/demo`](docs/demo).*
+*A 33-second terminal walkthrough: cluster health, the approval queue, approving a whitelisted action (ccloud in dry-run), the Safety Gate rejecting a direct `/execute` call, and a memory search. Recorded against a throwaway local CockroachDB with mock Bedrock, before the Safety Gate required a service token (the recording shows the older allowlist message; re-render it with the scripts in [`docs/demo`](docs/demo) to see the current 401).*
 
 ## Why CortexOps
 
 - **Decision memory.** Every proposal's reasoning is embedded and stored in CockroachDB (`VECTOR(1024)`), so you can ask `cortexops ask "why did we scale up?"` months later.
-- **Human approval.** The agent loop only ever writes decisions with status `proposed`. Execution is triggered by an explicit approve action in the CLI or dashboard.
-- **Safety Gate.** Execution goes through an allowlist of four action types. Anything else is rejected with HTTP 400. The LLM's free-text `ccloudCommand` is stored for display but is never executed.
+- **Human approval, enforced by the server.** The agent loop only ever writes decisions with status `proposed`. Only an approve action moves a decision to `approved`, and the go-agent runs only `approved` decisions, each at most once.
+- **Safety Gate.** `POST /execute` requires a shared service token, JSON, an allowlisted action type and an approved decision. Anything else is rejected. The LLM's free-text `ccloudCommand` is stored for display but is never executed.
 
 ## Quick Start (no AWS)
 
@@ -36,15 +36,20 @@ cockroach sql --url "$COCKROACH_CONN_STRING" -f db/schema.sql
 cp .env.example node-orchestrator/.env
 #    then edit node-orchestrator/.env and set COCKROACH_CONN_STRING
 
-# 3. Go agent config (all four values are required at startup)
+# 3. Shared Safety Gate token: the orchestrator sends it, the go-agent requires it
+export CORTEXOPS_AGENT_TOKEN="$(openssl rand -hex 32)"
+echo "CORTEXOPS_AGENT_TOKEN=$CORTEXOPS_AGENT_TOKEN" >> node-orchestrator/.env
+
+# 4. Go agent config (all five values are required at startup)
 cat > go-agent/.env <<EOF
 COCKROACH_CONN_STRING=$COCKROACH_CONN_STRING
 COCKROACH_MCP_ENDPOINT=http://localhost:0
 COCKROACH_MCP_API_KEY=your-service-account-api-key
 CCLOUD_CLUSTER_NAME=demo-cluster
+CORTEXOPS_AGENT_TOKEN=$CORTEXOPS_AGENT_TOKEN
 EOF
 
-# 4. Start orchestrator (:4000), go-agent (:5005), frontend (:5173)
+# 5. Start orchestrator (:4000), go-agent (127.0.0.1:5005), frontend (:5173)
 ./start.sh
 ```
 
@@ -67,7 +72,16 @@ In mock mode the embeddings are deterministic hashes of the text, not semantic v
 
 ## Safety Gate
 
-Implemented in `go-agent/main.go` (`POST /execute`, port 5005) as an explicit `switch` on `actionType`.
+Implemented in `go-agent/gate/gate.go` and served by the go-agent as `POST /execute` on `127.0.0.1:5005` (set `GO_AGENT_HOST` to change the interface). A request runs a `ccloud` command only if it passes every check, in this order:
+
+| Check | Rejected with |
+|---|---|
+| `Authorization: Bearer <CORTEXOPS_AGENT_TOKEN>`, compared in constant time; only the orchestrator holds the token | 401 |
+| `Content-Type: application/json` (a cross-site page cannot send this without a CORS preflight) | 415 |
+| `actionType` is on the allowlist below | 400 |
+| The decision exists, is `approved` for exactly this `actionType`, and has not run yet | 409 |
+
+The last check and the status change to `executing` are one atomic `UPDATE`, so a decision runs at most once. The orchestrator's approve endpoint moves a decision from `proposed` to `approved` the same way, and refuses anything that is not `proposed`. Human approval is therefore enforced by the server, not only by the dashboard or CLI.
 
 | `actionType` | What runs | Notes |
 |---|---|---|
@@ -76,12 +90,25 @@ Implemented in `go-agent/main.go` (`POST /execute`, port 5005) as an explicit `s
 | `schema_review` | `ccloud cluster describe --cluster <name>` | Read-only |
 | `no_action` | Nothing; returns an audit message | |
 
-Anything else returns HTTP 400 and never reaches `ccloud`. Command arguments are built in `go-agent/ccloud/wrapper.go` from fixed templates, never from model output.
+Command arguments are built in `go-agent/ccloud/wrapper.go` from fixed templates, never from model output.
 
-Example of a blocked action (output format is from the code):
+A direct call without the token (output format is from the code):
 
 ```bash
 curl -s -X POST localhost:5005/execute \
+  -H 'Content-Type: application/json' \
+  -d '{"decisionId":"test","actionType":"scale_up"}'
+```
+
+```json
+{"error":"missing or invalid service token"}
+```
+
+With the token, an action that is not on the allowlist is still refused before any database lookup:
+
+```bash
+curl -s -X POST localhost:5005/execute \
+  -H "Authorization: Bearer $CORTEXOPS_AGENT_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"decisionId":"test","actionType":"drop_database"}'
 ```
@@ -90,7 +117,13 @@ curl -s -X POST localhost:5005/execute \
 {"error":"actionType 'drop_database' rejected by safety whitelist"}
 ```
 
-The agent log also prints `[Rejected] Action type "drop_database" is not in the execution whitelist!`.
+And an allowlisted action for a decision nobody approved:
+
+```json
+{"error":"decision 3f2b8c1e-9a4d-4e6f-8b2a-1c5d7e9f0a12 is not approved for 'scale_up', or it was already executed"}
+```
+
+Run the gate's tests with `cd go-agent && go test ./gate/` and the orchestrator's approval tests with `cd node-orchestrator && npm test`.
 
 ## Architecture
 
@@ -197,7 +230,7 @@ BEDROCK_EMBEDDING_MODEL_ID=cohere.embed-english-v3   # 1024 dims, matches VECTOR
 
 Global flags: `-o table|json|plain`, `-q`, `-n <limit>`, `--no-color`, `--status`, `--api-url`, `--config`. Other command groups: `cluster`, `decision`, `memory`, `config`, `version`.
 
-If the orchestrator is unreachable, `status`, `queue` and `ask` fall back to querying CockroachDB directly. In that mode `ask` uses text matching, not vector search.
+If the orchestrator is unreachable, `status`, `queue` and `ask` fall back to querying CockroachDB directly. In that mode `ask` uses text matching, not vector search. `reject` also falls back (for `proposed` decisions only). `approve` never does: approvals execute only through the orchestrator and the Safety Gate.
 
 ## Example output
 
@@ -249,7 +282,7 @@ no_color: false
 default_limit: 20
 ```
 
-Service configuration uses environment variables. See [`.env.example`](.env.example). Go-agent additionally reads `COCKROACH_MCP_ENDPOINT`, `COCKROACH_MCP_API_KEY`, `CCLOUD_CLUSTER_NAME`, `CCLOUD_DRY_RUN` (default `true`), `SKILLS_REPO_PATH`, `NODE_ORCHESTRATOR_URL`, `GO_AGENT_PORT` and `OBSERVE_INTERVAL_SECONDS`.
+Service configuration uses environment variables. See [`.env.example`](.env.example). Go-agent additionally reads `COCKROACH_MCP_ENDPOINT`, `COCKROACH_MCP_API_KEY`, `CCLOUD_CLUSTER_NAME`, `CORTEXOPS_AGENT_TOKEN` (required, at least 32 random characters), `CCLOUD_DRY_RUN` (default `true`), `SKILLS_REPO_PATH`, `NODE_ORCHESTRATOR_URL`, `GO_AGENT_HOST` (default `127.0.0.1`), `GO_AGENT_PORT` and `OBSERVE_INTERVAL_SECONDS`. The orchestrator reads the same `CORTEXOPS_AGENT_TOKEN`, plus `GO_AGENT_URL` and `CORS_ORIGINS` (default `http://localhost:5173,http://127.0.0.1:5173`). The go-agent and the orchestrator must use the same database, because the gate checks approval in the `decisions` table.
 
 Real credentials belong in `.env` files (git-ignored) or a secret manager. Never commit connection strings, AWS keys or MCP API keys.
 
@@ -266,18 +299,18 @@ Real credentials belong in `.env` files (git-ignored) or a secret manager. Never
 
 ## Limitations
 
-- **Approval is enforced by workflow, not by the gate.** `POST /execute` on the Go agent is unauthenticated and does not check that a decision was approved. The orchestrator's approve endpoint also does not check that a decision is still `proposed`. Run the agent on localhost or a private network.
+- **Operators are not authenticated yet.** The Safety Gate authenticates the orchestrator and checks approval state, but the orchestrator API and dashboard do not sign users in, so anyone who can reach port 4000 from an allowed origin or a local process can approve. Keep the orchestrator on localhost or a private network until operator sign-in (for example Amazon Cognito) is added.
 - **Non-zero `ccloud` exit codes are recorded but not treated as failures.** A failed command can still be marked `executed`.
 - **Remediation effect is simulated.** After an approval, the orchestrator writes a synthetic "recovered" snapshot (CPU 8.5%). It does not measure the cluster.
 - **Telemetry is mostly simulated.** The MCP client falls back to a fixed snapshot on any error, and its tool names and response shape have not been validated against a live Managed MCP server in this repo. `status` reads `cluster_snapshots`, which is only written by the simulate endpoints, approvals and the CLI.
 - **Agent Skills are not effectively injected in the scheduled loop.** The matcher needs a `when_to_use` list in each skill's frontmatter, which the bundled skills do not have, and the default `./skills-repo` path is git-ignored.
 - **Scope is narrow.** Four actions, scale-up fixed at +1 node, and the model chooses among them.
 - **Search operator needs checking.** The index uses `vector_cosine_ops`, but queries order by `<->`. In CockroachDB `<->` is L2 distance and `<=>` is cosine distance, so the index may not be used and results are L2-ranked.
-- **Tests and CI are minimal.** One test file covers a copy of the `/execute` handler, not the production handler. There are no tests for other packages and no CI workflow.
+- **Tests and CI are minimal.** The Safety Gate (`go-agent/gate`) and the approve flow (`node-orchestrator/src/approval.js`) have tests; other packages do not, and there is no CI workflow.
 
 ## Roadmap
 
-- Verify approval state and add authentication on `/execute`.
+- Add operator sign-in to the dashboard and API, and record who approved each decision.
 - Treat non-zero `ccloud` exit codes as failures.
 - Align the vector query operator with the index and add a regression test.
 - Wire live MCP telemetry into `cluster_snapshots` and add CI.

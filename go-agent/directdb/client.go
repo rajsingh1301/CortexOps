@@ -280,48 +280,6 @@ func (c *Client) GetDecision(ctx context.Context, idStr string) (*DecisionRow, e
 	return &d, nil
 }
 
-// ApproveDecision marks a proposed decision as executed in the database.
-func (c *Client) ApproveDecision(ctx context.Context, idStr string, outcome string) (*DecisionRow, error) {
-	d, err := c.GetDecision(ctx, idStr)
-	if err != nil {
-		return nil, err
-	}
-
-	queryCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-
-	uid, err := uuid.Parse(d.ID)
-	if err != nil {
-		return nil, err
-	}
-
-	if outcome == "" {
-		outcome = "Approved and recorded directly via CortexOps SQL client"
-	}
-
-	_, err = c.pool.Exec(queryCtx, `
-		UPDATE decisions
-		SET status = 'executed', outcome = $2, resolved_at = now()
-		WHERE id = $1
-	`, uid, outcome)
-
-	if err != nil {
-		return nil, fmt.Errorf("updating decision to executed: %w", err)
-	}
-
-	// Auto-heal telemetry: Insert post-remediation low CPU recovery snapshot (8.5%)
-	_, _ = c.pool.Exec(queryCtx, `
-		INSERT INTO cluster_snapshots (cpu_percent, active_queries, contention_events, replication_status, captured_at)
-		VALUES (8.5, 2, 0, 'healthy', now())
-	`)
-
-	d.Status = "executed"
-	d.Outcome = outcome
-	now := time.Now().UTC()
-	d.ResolvedAt = &now
-	return d, nil
-}
-
 // RejectDecision marks a proposed decision as rejected.
 func (c *Client) RejectDecision(ctx context.Context, idStr string) (*DecisionRow, error) {
 	d, err := c.GetDecision(ctx, idStr)
@@ -337,14 +295,17 @@ func (c *Client) RejectDecision(ctx context.Context, idStr string) (*DecisionRow
 		return nil, err
 	}
 
-	_, err = c.pool.Exec(queryCtx, `
+	tag, err := c.pool.Exec(queryCtx, `
 		UPDATE decisions
 		SET status = 'rejected', resolved_at = now()
-		WHERE id = $1
+		WHERE id = $1 AND status = 'proposed'
 	`, uid)
 
 	if err != nil {
 		return nil, fmt.Errorf("updating decision to rejected: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, fmt.Errorf("decision %s is '%s'; only 'proposed' decisions can be rejected", d.ID, d.Status)
 	}
 
 	d.Status = "rejected"

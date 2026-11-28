@@ -339,6 +339,17 @@ func stopSpinner(s *spinner.Spinner) {
 	}
 }
 
+// apiErrorMessage extracts {"error": "..."} from an orchestrator response body.
+func apiErrorMessage(body []byte, statusCode int) string {
+	var apiErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Error != "" {
+		return apiErr.Error
+	}
+	return fmt.Sprintf("HTTP %d from orchestrator", statusCode)
+}
+
 func printErrorAndExit(summary string, suggestion string) {
 	outFormat := getEffectiveOutputFormat()
 	if outFormat == "json" {
@@ -1063,26 +1074,31 @@ func fetchDecisionsCmd() tea.Cmd {
 func executeDecisionCmd(action, id string) tea.Cmd {
 	return func() tea.Msg {
 		apiURL := getEffectiveAPIURL()
-		client := &http.Client{Timeout: 1200 * time.Millisecond}
+		client := &http.Client{Timeout: 30 * time.Second}
 		url := fmt.Sprintf("%s/decisions/%s/%s", apiURL, id, action)
 		resp, err := client.Post(url, "application/json", nil)
-		if err == nil && resp.StatusCode == http.StatusOK {
-			defer resp.Body.Close()
-			return decisionActionCompletedMsg{action: action, id: id}
+		if err == nil {
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return decisionActionCompletedMsg{action: action, id: id}
+			}
+			return decisionActionCompletedMsg{action: action, id: id, err: fmt.Errorf("%s refused: %s", action, apiErrorMessage(bodyBytes, resp.StatusCode))}
 		}
 
-		// Direct CockroachDB Fallback
+		// Approvals execute only through the orchestrator and the Safety Gate.
+		if action == "approve" {
+			return decisionActionCompletedMsg{action: action, id: id, err: fmt.Errorf("orchestrator unreachable at %s; approvals execute only through the orchestrator and the go-agent Safety Gate", apiURL)}
+		}
+
+		// Direct CockroachDB Fallback (reject only, orchestrator unreachable)
 		dbClient, dbErr := getDirectDBClient()
 		if dbErr != nil {
 			return decisionActionCompletedMsg{action: action, id: id, err: dbErr}
 		}
 		defer dbClient.Close()
 
-		if action == "approve" {
-			_, err = dbClient.ApproveDecision(context.Background(), id, "Approved and executed directly via CortexOps SQL client")
-		} else {
-			_, err = dbClient.RejectDecision(context.Background(), id)
-		}
+		_, err = dbClient.RejectDecision(context.Background(), id)
 		if err != nil {
 			return decisionActionCompletedMsg{action: action, id: id, err: err}
 		}
@@ -1708,42 +1724,29 @@ func handleDecisionApprove(id string) {
 
 	var result approveResult
 
-	// 1. Try Daemon API
-	daemonClient := &http.Client{Timeout: 1200 * time.Millisecond}
+	// Approvals run only through the orchestrator, which calls the go-agent
+	// Safety Gate. There is no direct-SQL fallback: marking a decision
+	// 'executed' in the database without running it would falsify the journal.
+	daemonClient := &http.Client{Timeout: 30 * time.Second}
 	resp, err := daemonClient.Post(fmt.Sprintf("%s/decisions/%s/approve", apiURL, id), "application/json", nil)
-	if err == nil && resp.StatusCode == http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		_ = json.Unmarshal(bodyBytes, &result)
-		result.Mode = "Orchestrator Daemon"
+	if err != nil {
+		stopSpinner(s)
+		printErrorAndExit(
+			fmt.Sprintf("Approval failed: orchestrator unreachable at %s: %v", apiURL, err),
+			"Start node-orchestrator (./start.sh). Approvals execute only through the orchestrator and the go-agent Safety Gate.",
+		)
 	}
-
-	// 2. Direct CockroachDB Fallback
-	if result.Status == "" {
-		dbClient, dbErr := getDirectDBClient()
-		if dbErr != nil {
-			stopSpinner(s)
-			printErrorAndExit(
-				fmt.Sprintf("Approval failed: %v", dbErr),
-				"Run 'cortexops init' to configure your CockroachDB connection string, or start node-orchestrator.",
-			)
-		}
-		defer dbClient.Close()
-
-		updated, err := dbClient.ApproveDecision(context.Background(), id, "Approved and recorded directly via CortexOps SQL client")
-		if err != nil {
-			stopSpinner(s)
-			printErrorAndExit(fmt.Sprintf("Direct SQL approval failed: %v", err), "Verify that the decision ID exists.")
-		}
-
-		result = approveResult{
-			ID:      updated.ID,
-			Status:  updated.Status,
-			Outcome: updated.Outcome,
-			Mode:    "Direct CockroachDB SQL",
-		}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		stopSpinner(s)
+		printErrorAndExit(
+			fmt.Sprintf("Approval refused: %s", apiErrorMessage(bodyBytes, resp.StatusCode)),
+			"Only 'proposed' decisions can be approved. Run 'cortexops queue' to list them.",
+		)
 	}
-
+	_ = json.Unmarshal(bodyBytes, &result)
+	result.Mode = "Orchestrator Daemon"
 	stopSpinner(s)
 
 	outFormat := getEffectiveOutputFormat()
@@ -1833,14 +1836,21 @@ func handleDecisionReject(id string) {
 	// 1. Try Daemon API
 	daemonClient := &http.Client{Timeout: 1200 * time.Millisecond}
 	resp, err := daemonClient.Post(fmt.Sprintf("%s/decisions/%s/reject", apiURL, id), "application/json", nil)
-	if err == nil && resp.StatusCode == http.StatusOK {
+	if err == nil {
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			stopSpinner(s)
+			printErrorAndExit(
+				fmt.Sprintf("Rejection refused: %s", apiErrorMessage(bodyBytes, resp.StatusCode)),
+				"Only 'proposed' decisions can be rejected. Run 'cortexops queue' to list them.",
+			)
+		}
 		_ = json.Unmarshal(bodyBytes, &result)
 		result.Mode = "Orchestrator Daemon"
 	}
 
-	// 2. Direct CockroachDB Fallback
+	// 2. Direct CockroachDB Fallback (only when the orchestrator is unreachable)
 	if result.Status == "" {
 		dbClient, dbErr := getDirectDBClient()
 		if dbErr != nil {

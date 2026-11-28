@@ -50,7 +50,7 @@ Type "cortexops approve a625baf7-1361-47a1-b468-75c0b9e18c10"
 Enter
 Sleep 4s
 
-# 4. The Safety Gate rejects an action that is not on the allowlist
+# 4. The Safety Gate rejects a direct call that lacks the service token (HTTP 401)
 Hide
 Type "clear"
 Enter

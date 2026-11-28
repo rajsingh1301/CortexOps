@@ -139,6 +139,32 @@ export async function setDecisionStatus(id, status) {
   return rows[0];
 }
 
+// Atomically moves a decision from 'proposed' to 'approved'.
+// Returns the row, or null when the decision is not 'proposed' (already
+// approved, executed, rejected or failed), so it can be approved only once.
+export async function markApproved(id) {
+  if (!pool || !isConnected) return null;
+  const { rows } = await pool.query(
+    `UPDATE decisions SET status = 'approved'
+     WHERE id = $1 AND status = 'proposed'
+     RETURNING id, action_type, status`,
+    [id]
+  );
+  return rows[0] || null;
+}
+
+// Atomically moves a decision from 'proposed' to 'rejected'; null if it was not 'proposed'.
+export async function markRejected(id) {
+  if (!pool || !isConnected) return null;
+  const { rows } = await pool.query(
+    `UPDATE decisions SET status = 'rejected', resolved_at = now()
+     WHERE id = $1 AND status = 'proposed'
+     RETURNING id, status`,
+    [id]
+  );
+  return rows[0] || null;
+}
+
 export async function recordOutcome(id, outcome) {
   if (!pool || !isConnected) return null;
   const { rows } = await pool.query(
