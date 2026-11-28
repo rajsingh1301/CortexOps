@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/banner.svg" alt="CortexOps: proposes fixes, remembers why, waits for a human to approve" width="100%"></p>
+
 # CortexOps
 
 > An AI-assisted operations agent for CockroachDB. It proposes fixes, remembers why, and waits for a human to approve.
@@ -126,6 +128,10 @@ And an allowlisted action for a decision nobody approved:
 Run the gate's tests with `cd go-agent && go test ./gate/` and the orchestrator's approval tests with `cd node-orchestrator && npm test`.
 
 ## Architecture
+
+![CortexOps architecture](docs/assets/architecture.svg)
+
+The same flow as a text diagram:
 
 ```
  ┌────────────────────────────────────────────────────────┐

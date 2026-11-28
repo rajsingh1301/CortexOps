@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-labelledby="t d">
+  <title id="t">CortexOps architecture</title>
+  <desc id="d">The go-agent observes CockroachDB, asks the Node orchestrator to reason with Amazon Bedrock, and records a proposed decision. A human approves it through the orchestrator, which calls the go-agent Safety Gate. Only approved, allowlisted actions run once through the ccloud wrapper.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker>
+    <style>
+      text{font-family:Inter,'Segoe UI',Helvetica,Arial,sans-serif;fill:#0f172a}
+      .h{font-size:17px;font-weight:700}.s{font-size:13px;fill:#475569}.l{font-size:12px;fill:#334155}
+      .box{fill:#fff;stroke:#94a3b8;stroke-width:1.5}
+      .ln{stroke:#475569;stroke-width:2;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="1200" height="560" rx="16" fill="#f8fafc"/>
+  <text x="40" y="44" class="h" style="font-size:22px">CortexOps: observe, reason, record, approve, execute</text>
+
+  <!-- CockroachDB -->
+  <rect x="40" y="90" width="230" height="130" rx="12" class="box" stroke="#6933ff"/>
+  <text x="60" y="120" class="h">CockroachDB Cloud</text>
+  <text x="60" y="144" class="s">Managed MCP server (read)</text>
+  <text x="60" y="164" class="s">decisions + VECTOR(1024) memory</text>
+  <text x="60" y="184" class="s">cluster_snapshots, skill_invocations</text>
+
+  <!-- go-agent -->
+  <rect x="370" y="90" width="260" height="130" rx="12" class="box" stroke="#00add8"/>
+  <text x="390" y="120" class="h">go-agent</text>
+  <text x="390" y="144" class="s">Observe via MCP, load skills</text>
+  <text x="390" y="164" class="s">Writes decisions as "proposed"</text>
+  <text x="390" y="184" class="s">Only place ccloud can run</text>
+
+  <!-- orchestrator -->
+  <rect x="730" y="90" width="230" height="130" rx="12" class="box" stroke="#3c873a"/>
+  <text x="750" y="120" class="h">node-orchestrator</text>
+  <text x="750" y="144" class="s">/reason, similarity search</text>
+  <text x="750" y="164" class="s">/approve, /reject (atomic)</text>
+  <text x="750" y="184" class="s">CORS allowlist, JSON only</text>
+
+  <!-- bedrock -->
+  <rect x="990" y="90" width="170" height="130" rx="12" class="box" stroke="#ff9900"/>
+  <text x="1010" y="120" class="h">Amazon Bedrock</text>
+  <text x="1010" y="144" class="s">Claude reasoning</text>
+  <text x="1010" y="164" class="s">Titan embeddings</text>
+
+  <!-- UI -->
+  <rect x="730" y="330" width="230" height="100" rx="12" class="box" stroke="#149eca"/>
+  <text x="750" y="360" class="h">Human reviewer</text>
+  <text x="750" y="384" class="s">React dashboard or</text>
+  <text x="750" y="404" class="s">cortexops CLI / TUI</text>
+
+  <!-- gate -->
+  <rect x="370" y="330" width="260" height="170" rx="12" fill="#ecfdf5" stroke="#16a34a" stroke-width="2"/>
+  <text x="390" y="360" class="h">Safety Gate (POST /execute)</text>
+  <text x="390" y="384" class="l">1. Bearer service token</text>
+  <text x="390" y="402" class="l">2. JSON body, max 64 KB</text>
+  <text x="390" y="420" class="l">3. Action on allowlist</text>
+  <text x="390" y="438" class="l">4. Decision is "approved"</text>
+  <text x="390" y="456" class="l">5. Claim once (approved to executing)</text>
+  <text x="390" y="480" class="s">LLM free text is never executed</text>
+
+  <!-- ccloud -->
+  <rect x="40" y="350" width="230" height="130" rx="12" class="box" stroke="#6933ff"/>
+  <text x="60" y="380" class="h">ccloud wrapper</text>
+  <text x="60" y="404" class="s">backup, scale_up,</text>
+  <text x="60" y="424" class="s">schema_review, no_action</text>
+  <text x="60" y="444" class="s">Dry-run by default</text>
+
+  <!-- arrows -->
+  <path class="ln" d="M370 130 L270 130"/><text x="285" y="122" class="l">MCP read</text>
+  <path class="ln" d="M630 130 L730 130"/><text x="648" y="122" class="l">POST /reason</text>
+  <path class="ln" d="M960 130 L990 130"/>
+  <path class="ln" d="M500 90 L500 66 L155 66 L155 90"/><text x="250" y="60" class="l">record proposed decision</text>
+  <path class="ln" d="M845 330 L845 220"/><text x="855" y="285" class="l">Approve / Reject</text>
+  <path class="ln" d="M730 400 L630 400"/><text x="650" y="392" class="l">/execute + token</text>
+  <path class="ln" d="M370 415 L270 415"/><text x="283" y="407" class="l">runs once</text>
+</svg>
