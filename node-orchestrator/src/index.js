@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import { embed, reason } from "./bedrock.js";
+import { approveAndExecute, createAgentClient, isDecisionId } from "./approval.js";
 import { 
   listDecisions, 
   similarDecisions, 
@@ -13,12 +14,35 @@ import {
   insertSnapshot,
   isDbConnected,
   getActiveConnectionString,
-  updateConnection
+  updateConnection,
+  markApproved,
+  markRejected
 } from "./db.js";
 
 const app = express();
-app.use(cors());
+
+// Only the dashboard's own origin may call this API from a browser.
+const allowedOrigins = (process.env.CORS_ORIGINS || "http://localhost:5173,http://127.0.0.1:5173")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
+
+// State-changing routes accept JSON only. A cross-site page cannot send a JSON
+// request without a CORS preflight, and the preflight fails for other origins.
+function requireJson(req, res, next) {
+  if (!req.is("application/json")) {
+    return res.status(415).json({ error: "Content-Type must be application/json" });
+  }
+  next();
+}
+
+// Shared secret the go-agent Safety Gate requires on POST /execute.
+const AGENT_TOKEN = process.env.CORTEXOPS_AGENT_TOKEN || "";
+if (!AGENT_TOKEN) {
+  console.warn("! CORTEXOPS_AGENT_TOKEN is not set: approvals will be refused until it matches the go-agent's token.");
+}
 
 // GET /cluster/status
 app.get("/cluster/status", (req, res) => {
@@ -37,7 +61,7 @@ app.get("/cluster/status", (req, res) => {
 });
 
 // POST /cluster/connect -> user connects cluster directly from web dashboard
-app.post("/cluster/connect", async (req, res) => {
+app.post("/cluster/connect", requireJson, async (req, res) => {
   const { connectionString, label } = req.body || {};
   if (!connectionString || !connectionString.trim()) {
     return res.status(400).json({ error: "CockroachDB connection string is required." });
@@ -146,79 +170,66 @@ app.get("/decisions", async (req, res) => {
   }
 });
 
-// POST /decisions/:id/approve -> triggers go-agent execution at :5000/execute
-app.post("/decisions/:id/approve", async (req, res) => {
+// POST /decisions/:id/approve -> proposed -> approved, then go-agent POST /execute
+app.post("/decisions/:id/approve", requireJson, async (req, res) => {
   const { id } = req.params;
+  if (!AGENT_TOKEN) {
+    return res.status(500).json({ error: "Orchestrator is missing CORTEXOPS_AGENT_TOKEN; it must match the go-agent's token." });
+  }
   try {
-    const decision = await getDecisionById(id);
-    if (!decision) {
-      return res.status(404).json({ error: `Decision with ID ${id} not found.` });
-    }
-
-    const goAgentUrl = process.env.GO_AGENT_URL || "http://localhost:5005";
-    const response = await fetch(`${goAgentUrl}/execute`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        decisionId: id,
-        actionType: decision.action_type,
-      }),
+    const callAgent = createAgentClient({
+      baseUrl: process.env.GO_AGENT_URL || "http://localhost:5005",
+      token: AGENT_TOKEN,
+    });
+    const result = await approveAndExecute(id, {
+      getDecision: getDecisionById,
+      markApproved,
+      callAgent,
+      setStatus: setDecisionStatus,
+      recordOutcome,
     });
 
-    const resultData = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      const errorMsg = resultData.error || resultData.Stdout || `HTTP ${response.status} from go-agent`;
-      await setDecisionStatus(id, "failed");
-      await recordOutcome(id, `Execution failed: ${errorMsg}`);
-      return res.status(500).json({
-        id,
-        status: "failed",
-        error: errorMsg,
-      });
+    if (result.executed) {
+      // Auto-heal telemetry: Record post-remediation recovery snapshot (CPU drops to normal 8.5%)
+      await insertSnapshot({
+        cpuPercent: 8.5,
+        activeQueries: 2,
+        contentionEvents: 0,
+        replicationStatus: "healthy",
+        raw: {
+          cpu_percent: 8.5,
+          active_queries: 2,
+          contention_events: 0,
+          replication_status: "healthy",
+          remediated_decision_id: id,
+          remediated_action: result.actionType,
+          captured_at: new Date().toISOString()
+        }
+      }).catch(err => console.warn("Failed to insert recovery snapshot:", err.message));
+      result.body.post_remediation_cpu = 8.5;
     }
 
-    const outcomeText = resultData.Stdout || JSON.stringify(resultData);
-    await setDecisionStatus(id, "executed");
-    await recordOutcome(id, outcomeText);
-
-    // Auto-heal telemetry: Record post-remediation recovery snapshot (CPU drops to normal 8.5%)
-    await insertSnapshot({
-      cpuPercent: 8.5,
-      activeQueries: 2,
-      contentionEvents: 0,
-      replicationStatus: "healthy",
-      raw: {
-        cpu_percent: 8.5,
-        active_queries: 2,
-        contention_events: 0,
-        replication_status: "healthy",
-        remediated_decision_id: id,
-        remediated_action: decision.action_type,
-        captured_at: new Date().toISOString()
-      }
-    }).catch(err => console.warn("Failed to insert recovery snapshot:", err.message));
-
-    return res.json({
-      id,
-      status: "executed",
-      outcome: outcomeText,
-      result: resultData,
-      post_remediation_cpu: 8.5
-    });
+    return res.status(result.httpStatus).json(result.body);
   } catch (err) {
     console.error(`[POST /decisions/:id/approve Error] id: ${id}, error:`, err.message);
-    try {
-      await setDecisionStatus(id, "failed");
-      await recordOutcome(id, `Execution error: ${err.message}`);
-    } catch (_) {}
     return res.status(500).json({ error: `Failed to approve and execute decision: ${err.message}` });
   }
 });
 
-app.post("/decisions/:id/reject", async (req, res) => {
+app.post("/decisions/:id/reject", requireJson, async (req, res) => {
+  const { id } = req.params;
+  if (!isDecisionId(id)) {
+    return res.status(400).json({ error: `'${id}' is not a valid decision ID.` });
+  }
   try {
-    const updated = await setDecisionStatus(req.params.id, "rejected");
+    const updated = await markRejected(id);
+    if (!updated) {
+      const decision = await getDecisionById(id);
+      if (!decision) {
+        return res.status(404).json({ error: `Decision with ID ${id} not found.` });
+      }
+      return res.status(409).json({ id, status: decision.status, error: `Decision ${id} is '${decision.status}'; only 'proposed' decisions can be rejected.` });
+    }
     res.json(updated);
   } catch (err) {
     console.error(err);

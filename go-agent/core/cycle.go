@@ -41,12 +41,6 @@ type ReasonResponse struct {
 	CcloudCommand *string   `json:"ccloudCommand"`
 }
 
-// ExecuteRequest is the payload for the POST /execute safety gate.
-type ExecuteRequest struct {
-	DecisionID string `json:"decisionId"`
-	ActionType string `json:"actionType"`
-}
-
 // CycleResult summarizes the outcome of one observe-reason-record cycle.
 type CycleResult struct {
 	DecisionID string  `json:"decisionId"`

@@ -70,6 +70,27 @@ func (s *Store) RecordDecision(ctx context.Context, d Decision) (uuid.UUID, erro
 	return id, nil
 }
 
+// ClaimApproved atomically moves a decision from 'approved' to 'executing'.
+// It returns true only if a row with this id, status 'approved' and this
+// action type existed and this call changed it. Because the check and the
+// update are one statement, a decision can be claimed (and executed) once.
+// It implements gate.Claimer for the POST /execute Safety Gate.
+func (s *Store) ClaimApproved(ctx context.Context, decisionID, actionType string) (bool, error) {
+	id, err := uuid.Parse(decisionID)
+	if err != nil {
+		return false, nil // not a decision id, so there is nothing to claim
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE decisions
+		SET status = 'executing'
+		WHERE id = $1 AND status = 'approved' AND action_type = $2
+	`, id, actionType)
+	if err != nil {
+		return false, fmt.Errorf("claiming approved decision: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // MarkExecuted updates a decision after a human approves it and the
 // ccloud command has actually run.
 func (s *Store) MarkExecuted(ctx context.Context, id uuid.UUID, outcome string) error {

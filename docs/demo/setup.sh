@@ -16,7 +16,9 @@ cockroach start-single-node --insecure --store="$DEMO_DIR/crdb" \
 sleep 4
 cockroach sql --insecure --host=localhost:26300 -f "$ROOT/db/schema.sql" >/dev/null
 
-COMMON_ENV=(env -i PATH="$PATH" HOME="$DEMO_DIR/home" COCKROACH_CONN_STRING="$CONN")
+# One-off service token shared by the orchestrator and the go-agent Safety Gate.
+AGENT_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+COMMON_ENV=(env -i PATH="$PATH" HOME="$DEMO_DIR/home" COCKROACH_CONN_STRING="$CONN" CORTEXOPS_AGENT_TOKEN="$AGENT_TOKEN")
 
 ( cd "$ROOT/node-orchestrator" && exec "${COMMON_ENV[@]}" USE_MOCK_BEDROCK=true \
     BEDROCK_EMBEDDING_MODEL_ID=cohere.embed-english-v3 PORT=4000 GO_AGENT_URL=http://localhost:5005 \

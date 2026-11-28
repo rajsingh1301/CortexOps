@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS decisions (
     mcp_context        JSONB,                      -- snapshot of cluster state that informed this decision
     skills_consulted   STRING[],                   -- names of Agent Skills consulted, e.g. {'performance-and-scaling'}
     ccloud_command     STRING,                      -- the actual command proposed/executed, if any
-    status             STRING NOT NULL DEFAULT 'proposed', -- proposed | approved | rejected | executed | failed
+    status             STRING NOT NULL DEFAULT 'proposed', -- proposed | approved | executing | executed | rejected | failed
     outcome            STRING,                     -- what happened after execution, filled in later
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     resolved_at        TIMESTAMPTZ
